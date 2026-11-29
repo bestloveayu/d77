@@ -63,9 +63,44 @@ const input=()=>({catalog:[['中文名稱','外文名稱','代購(台)','訂購�
   responses:[['時間戳記','真實姓名','電子郵件地址','手機號碼','FB暱稱','2026GM [A遊戲甲 2-3人：100元]'],['2026/11/1 上午 8:00','測試本名','test@example.com','0912345678','小測試',2]],
   ledger:[['品項','增減數量','東收入','于收入','東支出','于支出','季別'],['遊戲甲',3,'','','',300,'2025秋'],['遊戲甲',-1,100,'','','','2026秋']],
   team:{teamId:'team',resources:[],operations:[]},documents:{teamId:'team',documents:[]},rules:[]});
+
+test('used catalog and manual order collapse only inventory, preserving original order price and name',async()=>{
+  const s=input();s.catalog.push(['遊戲甲(二手)','',60,1,0,'','']);
+  s.ledger.push(['遊戲甲(二手)',2,'','','',50,'2026秋']);
+  s.documents.documents.push({kind:'manualOrder',id:'used-test',season:config.season,body:{name:'二手測試',items:[{name:'遊戲甲(二手)',quantity:1,unitPrice:59,localLineId:'line'}]}});
+  const r=await compose(s,config);
+  assert.equal(r.products.length,1);assert.equal(r.products[0].stock,2);assert.equal(r.products[0].usedStock,2);
+  assert.equal(r.products[0].ordered,2);assert.equal(r.products[0].usedOrdered,1);
+  const order=r.orders.find(o=>o.manual);assert.equal(order.lines[0].name,'遊戲甲(二手)');assert.equal(order.total,59);
+});
+
+test('used manual line maps to base catalog without becoming new demand',async()=>{
+ const s=input();s.ledger.push(['遊戲甲(二手)',2,'','','',50,'2026秋']);
+ s.documents.documents.push({kind:'manualOrder',id:'used-only',season:config.season,body:{name:'二手測試',items:[{name:'遊戲甲(二手)',quantity:1,unitPrice:59,localLineId:'line'}]}});
+ const r=await compose(s,config),o=r.orders.find(o=>o.manual);
+ assert.equal(o.lines[0].mapped,true);assert.equal(o.lines[0].name,'遊戲甲(二手)');
+ assert.equal(r.products[0].ordered,2);assert.equal(r.products[0].usedOrdered,1);assert.equal(r.products[0].usedStock,2);
+});
+
+test('only cancelled zero-result stale resources can be ignored after a source change',async()=>{
+  const origin=['2026秋','book',config.responseSheet,2,5],key=await digest(['purchase',...origin,'']);
+  const make=()=>{const s=input();s.team.resources=[{key,kind:'purchase',season:config.season,fingerprint:'old',doneQuantity:0,activeOperationId:null}];s.team.operations=[{kind:'purchase',season:config.season,status:'cancelled',resources:[{key,fingerprint:'old'}],results:[]}];return s;};
+  const clean=(await compose(make(),config)).orders[0];assert.equal(clean.status,'尚無雲端操作紀錄');assert.equal(clean.lines[0].evidence.purchased,'missing');assert.equal(clean.lines[0].purchased,null);
+  for(const mutate of [s=>s.team.resources[0].doneQuantity=1,s=>s.team.resources[0].activeOperationId='busy',s=>s.team.operations[0].status='done',s=>s.team.operations[0].results=[{key,quantity:1}],s=>s.team.operations=[],s=>s.team.operations[0].resources[0].fingerprint='unrelated']){
+    const s=make();mutate(s);assert.equal((await compose(s,config)).orders[0].status,'來源不一致待核對');
+  }
+});
+test('confirmed rename may discard only exact zero purchase evidence, not completed quantities',async()=>{
+  const source=input();source.catalog[1][0]='贏不了';source.responses[0][5]='【贏不了】100元';
+  const origin=['2026秋','book',config.responseSheet,2,5],key=await digest(['purchase',...origin,'']);
+  source.team.resources=[{key,kind:'purchase',label:'不能贏',season:config.season,fingerprint:await digest([origin,'不能贏',2]),doneQuantity:0,activeOperationId:null}];
+  assert.equal((await compose(source,config)).orders[0].lines[0].evidence.purchased,'missing');
+  source.team.resources[0].doneQuantity=1;assert.equal((await compose(source,config)).orders[0].status,'來源不一致待核對');
+  source.team.resources[0].doneQuantity=0;source.team.resources[0].fingerprint='different';assert.equal((await compose(source,config)).orders[0].status,'來源不一致待核對');
+});
 test('ledger shipment is known without collaboration; contacts not exposed; explicit alias resolves name',async()=>{
   const result=await compose(input(),config);
-  assert.equal(result.orders[0].name,'測試本名');assert.equal(result.orders[0].email,undefined);assert.equal(result.orders[0].phone,undefined);
+  assert.equal(result.orders[0].name,'測試本名');assert.equal(result.orders[0].email,undefined);assert.equal(result.orders[0].phone,'0912345678');
   assert.equal(result.products[0].stock,2);assert.equal(result.products[0].shortage,0);assert.equal(result.products[0].shortageEstimate,false);
   assert.equal(result.products[0].ordered,2);assert.equal(result.orders[0].lines[0].name,'遊戲甲');
   assert.equal(result.finance.income,100);assert.equal(result.finance.cost,0);
@@ -76,6 +111,15 @@ test('resource hashes match Python collaboration contract and preserve partial s
   source.team.resources=[{key:await digest(['shipment',...origin,'']),fingerprint:await digest([origin,'A遊戲甲',2]),doneQuantity:1,season:'2026秋'}];
   const result=await compose(source,config);
   assert.equal(result.orders[0].lines[0].shipped,1);assert.equal(result.products[0].outstanding,1);assert.equal(result.products[0].shortage,0);
+});
+test('actor is taken only from a completed operation with matching source evidence',async()=>{
+ const source=input(),origin=['2026秋','book','2026秋預購回應',2,5];
+ const key=await digest(['shipment',...origin,'']),fingerprint=await digest([origin,'A遊戲甲',2]);
+ source.team.resources=[{key,fingerprint,doneQuantity:1,season:'2026秋'}];
+ source.team.operations=[{season:'2026秋',kind:'shipment',status:'done',actor:'小東',resources:[{key,fingerprint}],results:[{key,quantity:1}]}];
+ assert.equal((await compose(source,config)).orders[0].lines[0].actionActors.shipped,'小東');
+ source.team.operations[0].resources[0].fingerprint='wrong';
+ assert.equal((await compose(source,config)).orders[0].lines[0].actionActors,undefined);
 });
 test('changed source fingerprint remains unknown rather than inheriting shipment',async()=>{
   const source=input();source.team.resources=[{key:await digest(['shipment','2026秋','book',config.responseSheet,2,5,'']),fingerprint:'wrong',doneQuantity:1,season:'2026秋'}];
