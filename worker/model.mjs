@@ -1,6 +1,7 @@
 import {classifyFollowUp,followUpFlags,needsAttention} from '../public/order-followup.js';
 import {parseTimestamp as stockTime} from '../public/timestamp.js';
 import {confirmedCatalog,confirmedName} from './confirmed-catalog.mjs';
+import {inventoryProducts} from './inventory-products.mjs';
 import {widgetFacts,itemFacts,pendingFacts} from './widget-facts.mjs';
 import {ruleChanges,ruleFacts,stockFacts,shortageFacts} from './activity-facts.mjs';
 export const norm = v => String(v ?? '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
@@ -169,6 +170,13 @@ async function resource(line, order, config, kind) {
   const identity=kind==='mail' ? [kind,...origin.slice(0,3),order.email.trim().toLowerCase(),norm(line.originalName)] : [kind,...origin,''];
   return {key:await pyDigest(identity),fingerprint:await pyDigest(kind==='mail'?identity:[origin,line.originalName,line.quantity])};
 }
+function cancelledUnusedResource(record, operations, kind, season) {
+  if(record.doneQuantity!==0||record.activeOperationId||record.kind!==kind)return false;
+  const related=operations.filter(op=>op.season===season&&op.kind===kind&&op.resources?.some(r=>r.key===record.key));
+  return related.length>0&&related.every(op=>op.status==='cancelled'&&
+    op.resources.some(r=>r.key===record.key&&r.fingerprint===record.fingerprint)&&
+    (!op.results||Array.isArray(op.results)&&op.results.every(r=>r.quantity===0)));
+}
 export async function compose(input, config, now = new Date().toISOString()) {
   const money=ledger(input.ledger,config.season);
   const confirmed=confirmedCatalog(catalog(input.catalog),config,[...money.stock.keys(),...money.stockUpdates.keys(),...money.invalidStockQuantities]);
@@ -183,17 +191,28 @@ export async function compose(input, config, now = new Date().toISOString()) {
     const b=doc.body;
     if(!b||!Array.isArray(b.items)) throw new Error('手動訂單資料不完整');
     orders.push({id:'manual-'+doc.id,manualId:doc.id,manual:true,name:b.name,email:b.email||'',phone:b.phone||'',nickname:'',time:b.createdAt||'',sourceSheet:'',
-      lines:b.items.map(i=>({name:resolve(i.name)?.name||confirmedName(i.name,config),originalName:i.name,quantity:i.quantity,price:i.unitPrice,localLineId:i.localLineId,mapped:!!resolve(i.name),purchased:null,shipped:null,mailed:null})),issues:[]});
+      lines:b.items.map(i=>{
+        const used=/[（(]二手[）)]\s*$/.test(i.name),direct=resolve(i.name),base=used?resolve(i.name.replace(/[（(]二手[）)]\s*$/,'')):null;
+        return {name:direct?.name||(base?base.name+'(二手)':confirmedName(i.name,config)),originalName:i.name,quantity:i.quantity,price:i.unitPrice,localLineId:i.localLineId,mapped:!!(direct||base),purchased:null,shipped:null,mailed:null};
+      }),issues:[]});
   }
   const resourceIndex=new Map();
   for (const r of team.resources.filter(r=>r.season===config.season)) {if(resourceIndex.has(r.key)) throw new Error('重複協作資源');resourceIndex.set(r.key,r);}
   for(const order of orders) for(const line of order.lines) {
-    line.noRulesRequired=resolve(line.name)?.noRulesRequired??null;
+    line.noRulesRequired=(resolve(line.name)||resolve(line.name.replace(/[（(]二手[）)]\s*$/,'')))?.noRulesRequired??null;
     line.evidence={purchased:'missing',shipped:'missing',mailed:'missing'};
     if(line.quantity==null){order.issues.push('數量待核對');continue;}
     for(const [kind,field] of [['purchase','purchased'],['shipment','shipped'],['mail','mailed']]) {
       const expected=await resource(line,order,config,kind),r=resourceIndex.get(expected.key);
       if(!r){line[field]=null;continue;}
+      if(kind==='purchase'&&r.doneQuantity===0&&!r.activeOperationId&&r.label==='不能贏'&&line.originalName==='贏不了'){
+        const previous=await resource({...line,originalName:'不能贏'},order,config,kind);
+        if(r.fingerprint===previous.fingerprint){line[field]=null;continue;}
+      }
+      // A cancelled attempt with no effects is not evidence for the current source.
+      if(r.fingerprint!==expected.fingerprint&&cancelledUnusedResource(r,team.operations,kind,config.season)){
+        line[field]=null;continue;
+      }
       if(r.fingerprint!==expected.fingerprint||!Number.isInteger(r.doneQuantity)||r.doneQuantity<0||r.doneQuantity>(kind==='mail'?1:line.quantity)) {
         order.issues.push(line.name+' 協作來源待核對');line.evidence[field]='conflict';line[field]=null;continue;
       }
@@ -248,29 +267,33 @@ export async function compose(input, config, now = new Date().toISOString()) {
       else d[key]-=tx.quantity;
     }
   }
-  const products=items.map(item=>{
+  const products=inventoryProducts(items.map(item=>{
     const rows=orders.flatMap(o=>o.lines.filter(l=>l.name===item.name).map(l=>({order:o,line:l})));
     const responseOrdered=rows.every(x=>x.line.quantity!==null)?rows.reduce((a,x)=>a+x.line.quantity,0):null;
     const ordered=item.ordered===null?responseOrdered:Number.isInteger(item.ordered)&&item.ordered>=0?item.ordered:null;
+    const usedRows=orders.flatMap(o=>o.lines.filter(l=>identify(l.name).used&&identify(l.name).match===item));
+    const usedVariants=items.filter(i=>identify(i.name).used&&identify(i.name).match===item);
+    const usedResponseOrdered=usedRows.length&&usedRows.every(l=>l.quantity!==null)?usedRows.reduce((sum,l)=>sum+l.quantity,0):null;
+    const usedOrdered=item.usedOrdered??(usedVariants.length===1?usedVariants[0].ordered:null)??usedResponseOrdered;
     const orderQuantityMismatch=ordered!==null&&(responseOrdered===null||ordered!==responseOrdered);
     const d=demand.get(item);
     const validShipment=!d.newInvalid&&d.new>=0&&(ordered===null||d.new<=ordered);
     const shipped=validShipment?d.new:null;
-    const usedShipped=!d.usedInvalid&&d.used>=0&&(item.usedOrdered===null||d.used<=item.usedOrdered)?d.used:null;
+    const usedShipped=!d.usedInvalid&&d.used>=0&&(usedOrdered===null||d.used<=usedOrdered)?d.used:null;
     const known=ordered!==null&&shipped!==null;
     if(!validShipment||usedShipped===null)money.issues.push(item.name+' 帳本出貨數量待核對');
     const inv=inventory.get(item),newStock=inv.newInvalid?null:inv.new,usedStock=inv.usedInvalid?null:inv.used,stockUpdate=inv.update;
     const rules=files.filter(f=>norm(f.name.replace(/_(?:中文規則書?|中文卡牌|卡表).*$/,''))===norm(item.name)).map(f=>({name:f.name,url:safeUrl(f.webViewLink||`https://drive.google.com/file/d/${encodeURIComponent(f.id)}/view`),cards:/中文卡牌|卡表/.test(f.name),modifiedTime:f.modifiedTime||''}));
     if(item.ruleUrl&&!rules.some(f=>f.url===item.ruleUrl))rules.push({name:'規則檔',url:item.ruleUrl,cards:false});
     const outstanding=known?Math.max(0,ordered-shipped):null;
-    const usedOutstanding=item.usedOrdered!==null&&usedShipped!==null?Math.max(0,item.usedOrdered-usedShipped):null;
+    const usedOutstanding=usedOrdered!==null&&usedShipped!==null?Math.max(0,usedOrdered-usedShipped):null;
     const usedShortage=usedOutstanding!==null&&usedStock!==null?Math.max(0,usedOutstanding-usedStock):null;
     const shortageEstimate=false;
-    return {...item,ordered,responseOrdered,orderQuantityMismatch,orderQuantitySource:item.ordered===null?'responses':'catalog',shipped,outstanding,shipmentSource:'ledger',usedShipped,usedOutstanding,usedShortage,stock:newStock,usedStock,shortage:known&&newStock!==null?Math.max(0,outstanding-newStock):null,shortageEstimate,
+    return {...item,ordered,usedOrdered,responseOrdered,orderQuantityMismatch,orderQuantitySource:item.ordered===null?'responses':'catalog',shipped,outstanding,shipmentSource:'ledger',usedShipped,usedOutstanding,usedShortage,stock:newStock,usedStock,shortage:known&&newStock!==null?Math.max(0,outstanding-newStock):null,shortageEstimate,
       shipmentTransactionIds:[...d.newTransactionIds],usedShipmentTransactionIds:[...d.usedTransactionIds],
       stockUpdatedAt:stockUpdate?.at||'',stockUpdatedTime:stockUpdate?.time??null,stockUpdatedRow:stockUpdate?.row??null,rules,
       customers:rows.map(x=>({id:x.order.id,name:x.order.name,mailed:x.line.mailed})),coverage:known&&!inv.newInvalid&&!inv.usedInvalid&&(item.usedOrdered===null||usedShortage!==null)?'confirmed':'unknown'};
-  });
+  }));
   for(const order of orders){order.total=order.lines.every(l=>l.quantity!==null&&l.price!==null)?order.lines.reduce((a,l)=>a+l.quantity*l.price,0):null;
     const knownSum=field=>order.lines.reduce((sum,l)=>sum+(l[field]??0),0);
     order.progress={total:order.lines.every(l=>l.quantity!==null)?knownSum('quantity'):null,purchased:knownSum('purchased'),shipped:knownSum('shipped'),mailed:order.lines.filter(l=>l.mailed===1).length,ruleTotal:order.lines.length,
@@ -278,8 +301,8 @@ export async function compose(input, config, now = new Date().toISOString()) {
     const evidence=order.lines.flatMap(l=>Object.values(l.evidence));
     order.status=evidence.includes('conflict')?'來源不一致待核對':order.issues.length?'待核對':evidence.includes('processing')?'雲端處理中':order.lines.length&&order.lines.every(l=>l.shipped===l.quantity)?'已出貨':order.lines.some(l=>l.purchased>0)?'待出貨':order.lines.length&&order.lines.every(l=>l.purchased===0&&l.shipped===0)?'尚未下單':evidence.some(x=>x!=='missing')?'部分操作尚無雲端紀錄':'尚無雲端操作紀錄';
     order.followUp=classifyFollowUp(order);
-    // Do not expose contact details to the mobile app.
-    delete order.email;order.phoneSuffix=order.phone?.slice(-3)||'';delete order.phone;
+    // Phone is available only through the authenticated board, never notifications.
+    delete order.email;order.phone=String(order.phone||'').trim();order.phoneSuffix=order.phone.slice(-3);
   }
   return {season:config.season,updatedAt:now,widgetFactsVersion:1,followUpVersion:3,inventoryVersion:3,stockCalculationVersion:1,unmatchedShipments,orders,products,finance:{income:money.income,cost:money.cost,profit:money.income-money.cost,eastDue:money.eastDue},
     ledgerDetailVersion:1,transactions:money.transactions,issues:money.issues,operations:team.operations.filter(o=>o.season===config.season).map(o=>({id:o.id,actor:o.actor,kind:o.kind,status:o.status,time:o.updatedAt||o.createdAt})),
@@ -357,4 +380,3 @@ export async function changes(previous, next) {
     await add('activity',o.id,(o.actor||'成員')+'完成'+({shipment:'出貨登記',purchase:'下單',mail:'規則寄送'}[o.kind]||'協作操作'),'雲端已確認',{page:'notifications'},o.time);
   return events.map(event=>{const facts=widgetFacts(next,event);return facts?{...event,widgetFacts:facts}:event;});
 }
-
