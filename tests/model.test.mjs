@@ -64,6 +64,15 @@ const input=()=>({catalog:[['中文名稱','外文名稱','代購(台)','訂購�
   ledger:[['品項','增減數量','東收入','于收入','東支出','于支出','季別'],['遊戲甲',3,'','','',300,'2025秋'],['遊戲甲',-1,100,'','','','2026秋']],
   team:{teamId:'team',resources:[],operations:[]},documents:{teamId:'team',documents:[]},rules:[]});
 
+test('Google default first-column heading retains actual response timestamps',async()=>{
+ const s=input();s.responses[0][0]='第 1 欄';
+ const r=await compose(s,config);assert.equal(r.orders[0].time,'2026/11/1 上午 8:00');
+});
+test('time fallback does not mistake a name or product column for response time',async()=>{
+ const s=input();s.responses[0][0]='其他資料';s.responses[1][0]='2026/11/1 上午 8:00';
+ const r=await compose(s,config);assert.equal(r.orders[0].time,'');
+});
+
 test('used catalog and manual order collapse only inventory, preserving original order price and name',async()=>{
   const s=input();s.catalog.push(['遊戲甲(二手)','',60,1,0,'','']);
   s.ledger.push(['遊戲甲(二手)',2,'','','',50,'2026秋']);
