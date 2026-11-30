@@ -67,6 +67,7 @@ const input=()=>({catalog:[['中文名稱','外文名稱','代購(台)','訂購�
 test('Google default first-column heading retains actual response timestamps',async()=>{
  const s=input();s.responses[0][0]='第 1 欄';
  const r=await compose(s,config);assert.equal(r.orders[0].time,'2026/11/1 上午 8:00');
+ assert.equal(r.orders[0].id,await digest([config.season,config.responseSheet,2,'','測試本名','test@example.com','0912345678']));
 });
 test('time fallback does not mistake a name or product column for response time',async()=>{
  const s=input();s.responses[0][0]='其他資料';s.responses[1][0]='2026/11/1 上午 8:00';
