@@ -85,7 +85,10 @@ export async function parseResponses(rows, config, items) {
   const emailCol = find(['電子郵件地址','電子郵件','email']);
   const phoneCol = find(['手機號碼','手機','電話','聯絡電話']);
   const nicknameCol = find(['FB暱稱','Facebook暱稱']);
-  const timeCol = find(['時間戳記','時間戳','timestamp','提交時間']);
+  let timeCol = find(['時間戳記','時間戳','timestamp','提交時間','填單時間','填表時間']);
+  // Google table conversion can rename the original timestamp header to "第 1 欄".
+  if(timeCol<0&&['第1欄','column1','column_1'].includes(normalized[0])&&
+     rows.slice(h+1).some(row=>stockTime(row[0])!==null))timeCol=0;
   const wishCol = normalized.findIndex(x => x.startsWith('許願區'));
   const storeCol = headers.findIndex(x => /取貨.*(?:店|門市)|門市名稱/.test(x));
   const ignored = new Set([nameCol,emailCol,phoneCol,nicknameCol,timeCol,wishCol,storeCol]);
