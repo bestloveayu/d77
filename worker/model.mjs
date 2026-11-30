@@ -85,7 +85,8 @@ export async function parseResponses(rows, config, items) {
   const emailCol = find(['電子郵件地址','電子郵件','email']);
   const phoneCol = find(['手機號碼','手機','電話','聯絡電話']);
   const nicknameCol = find(['FB暱稱','Facebook暱稱']);
-  let timeCol = find(['時間戳記','時間戳','timestamp','提交時間','填單時間','填表時間']);
+  const identityTimeCol = find(['時間戳記','時間戳','timestamp','提交時間']);
+  let timeCol = identityTimeCol<0?find(['填單時間','填表時間']):identityTimeCol;
   // Google table conversion can rename the original timestamp header to "第 1 欄".
   if(timeCol<0&&['第1欄','column1','column_1'].includes(normalized[0])&&
      rows.slice(h+1).some(row=>stockTime(row[0])!==null))timeCol=0;
@@ -116,7 +117,8 @@ export async function parseResponses(rows, config, items) {
     const email = String(row[emailCol] ?? '').trim().toLowerCase();
     const phone = String(row[phoneCol] ?? '').replace(/[\s\-()]/g,'');
     // Timestamp/contact bind the source. Row movement becomes a new source rather than silently inheriting history.
-    const id = await digest([config.season,config.responseSheet,i+1,String(row[timeCol] ?? ''),name,email,phone]);
+    // Recover display/sort time without changing existing IDs or replaying new-order notices.
+    const id = await digest([config.season,config.responseSheet,i+1,String(row[identityTimeCol] ?? ''),name,email,phone]);
     result.push({id,name,email,phone,nickname:String(row[nicknameCol]??''),time:String(row[timeCol]??''),wish,
       sourceRow:i+1,sourceSheet:config.responseSheet,manual:false,lines,issues:[]});
   }
